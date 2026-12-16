@@ -10,6 +10,9 @@
 // A circuit that fails to draw keeps the outline it already has, so an
 // OpenF1 outage never drops circuits. A GitHub Action
 // (.github/workflows/circuit-outlines.yml) runs it weekly.
+//
+// It asks OpenF1 alone, races and winners included: Jolpica answers GitHub's
+// runners with 403 Forbidden.
 
 import { execSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
@@ -17,7 +20,38 @@ import { fileURLToPath } from "node:url";
 import { CIRCUIT_OUTLINES } from "../lib/data/circuitOutlines.ts";
 import { buildOutline, buildTrackMap } from "../lib/domain/trackMap.ts";
 
-const JOLPICA = "https://api.jolpi.ca/ergast/f1/";
+// OpenF1's circuit_key to the Jolpica circuitId the app keys circuits by.
+// A new venue needs a line here before the script draws it; until then the
+// app draws it from OpenF1 at runtime.
+const CIRCUIT_IDS = {
+  2: "silverstone",
+  4: "hungaroring",
+  6: "imola",
+  7: "spa",
+  9: "americas",
+  10: "albert_park",
+  12: "sepang",
+  14: "interlagos",
+  15: "catalunya",
+  19: "red_bull_ring",
+  22: "monaco",
+  23: "villeneuve",
+  39: "monza",
+  46: "suzuka",
+  49: "shanghai",
+  55: "zandvoort",
+  61: "marina_bay",
+  63: "bahrain",
+  65: "rodriguez",
+  70: "yas_marina",
+  144: "baku",
+  149: "jeddah",
+  150: "losail",
+  151: "miami",
+  152: "vegas",
+  153: "madring",
+};
+
 const OPENF1 = "https://api.openf1.org/v1/";
 const FIRST_SEASON = 2023;
 // 30 a minute, with a little room
@@ -94,46 +128,41 @@ const loadOutline = async (sessionKey, driverNumber) => {
   return map && buildOutline(map);
 };
 
-// Every race at each circuit, latest first
+// Every race run at each circuit, latest first
 const races = new Map();
-const today = new Date().toISOString().slice(0, 10);
-for (let season = FIRST_SEASON; ; season++) {
-  const data = await getJson(`${JOLPICA}${season}/results/1.json?limit=100`);
-  const seasonRaces = data.MRData?.RaceTable.Races ?? [];
-  if (!seasonRaces.length) break;
-  seasonRaces.forEach((race) => {
-    const id = race.Circuit.circuitId;
-    races.set(id, [race, ...(races.get(id) ?? [])]);
-  });
-  await sleep(400);
+const now = new Date().toISOString();
+for (let year = FIRST_SEASON; ; year++) {
+  const sessions = await openF1("sessions", { year, session_name: "Race" });
+  if (!sessions.length) break;
+  sessions
+    .filter((s) => !s.is_cancelled && s.date_end < now)
+    .forEach((session) => {
+      const id = CIRCUIT_IDS[session.circuit_key];
+      if (!id) {
+        // A GitHub Actions annotation, so a new venue shows on the run
+        console.log(
+          `::warning::No circuitId for OpenF1 circuit_key ${session.circuit_key} (${session.circuit_short_name}): add it to CIRCUIT_IDS`,
+        );
+        return;
+      }
+      races.set(id, [session, ...(races.get(id) ?? [])]);
+    });
 }
 
-// Each season's race sessions, fetched once
-const seasonSessions = new Map();
-const getSessions = async (year) => {
-  if (!seasonSessions.has(year)) {
-    seasonSessions.set(
-      year,
-      await openF1("sessions", { year, session_name: "Race" }),
-    );
-  }
-  return seasonSessions.get(year);
-};
+const raceName = (session) => `${session.year} ${session.location}`;
 
 // The latest race there that OpenF1 can draw. Some have no car positions
 // at all (the 2026 Monaco Grand Prix is all zeros), so try the one before.
 const drawCircuit = async (circuitRaces) => {
-  for (const race of circuitRaces) {
-    if (race.date >= today) continue;
-    const sessions = await getSessions(race.season);
-    const session = sessions.find(
-      (s) => s.date_start.slice(0, 10) === race.date,
-    );
+  for (const session of circuitRaces) {
+    const [winner] = await openF1("session_result", {
+      session_key: session.session_key,
+      position: 1,
+    });
     const outline =
-      session &&
-      (await loadOutline(session.session_key, race.Results[0].number));
-    if (outline) return { race, outline };
-    console.log(`     no lap at ${race.season} ${race.raceName}`);
+      winner && (await loadOutline(session.session_key, winner.driver_number));
+    if (outline) return { session, outline };
+    console.log(`     no lap at ${raceName(session)}`);
   }
   return null;
 };
@@ -149,7 +178,7 @@ for (const [circuitId, circuitRaces] of [...races].sort(([a], [b]) =>
   const kept = !drawn && CIRCUIT_OUTLINES[circuitId];
   console.log(
     drawn
-      ? `ok   ${circuitId} (${drawn.race.season} ${drawn.race.raceName})`
+      ? `ok   ${circuitId} (${raceName(drawn.session)})`
       : kept
         ? `kept ${circuitId}`
         : `none ${circuitId}`,
